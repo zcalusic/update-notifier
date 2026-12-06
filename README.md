@@ -8,7 +8,7 @@
 
 Update notifier displays notification and an icon in the panel tray area when Debian package updates are available. You
 can hover the mouse over the icon to check how many updates are available. It's especially suitable for Debian
-testing/unstable users, because it checks for updates very often. Developed and tested on Xfce desktop environment, currently on Debian trixie.
+testing/unstable users, because it checks for updates very often. Developed and tested on Xfce desktop environment, currently on Debian forky.
 
 ![notification](https://cloud.githubusercontent.com/assets/12140851/17998625/ac821782-6b75-11e6-911a-dc0e9f2cffa0.png)
 &nbsp;
