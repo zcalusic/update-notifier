@@ -3,18 +3,14 @@
 # Use of this source code is governed by an MIT-style license that can be found in the LICENSE file.
 #
 
-.PHONY: default update-notifier install uninstall clean
+BINDIR := $(or $(shell go env GOBIN),$(shell go env GOPATH)/bin)
 
-default: update-notifier
+.PHONY: default install uninstall
 
-update-notifier:
-	@go build -v
+default: install
 
-install: update-notifier
-	sudo /usr/bin/install -m 755 update-notifier /usr/local/bin/update-notifier
+install:
+	go install
 
 uninstall:
-	sudo rm -f /usr/local/bin/update-notifier
-
-clean:
-	rm -f update-notifier
+	rm -f $(BINDIR)/update-notifier
