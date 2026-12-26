@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -192,53 +193,101 @@ func startWatcher(t *testing.T, address string) (*dbus.Conn, fakeWatcher) {
 	return conn, watcher
 }
 
-// testIcon is a 2×1 pixmap.
-var testIcon = []pixmap{{Width: 2, Height: 1, Data: []byte{255, 1, 2, 3, 128, 4, 5, 6}}}
+// testIcon has two sizes, 1×1 and 2×1.
+var testIcon = []*image.NRGBA{
+	{Pix: []byte{7, 8, 9, 255}, Stride: 4, Rect: image.Rect(0, 0, 1, 1)},
+	{Pix: []byte{1, 2, 3, 255, 200, 100, 50, 128}, Stride: 8, Rect: image.Rect(0, 0, 2, 1)},
+}
 
-func TestToPixmap(t *testing.T) {
-	img := image.NewNRGBA(image.Rect(10, 20, 12, 21)) // not at the origin
-	img.SetNRGBA(10, 20, color.NRGBA{R: 1, G: 2, B: 3, A: 255})
-	img.SetNRGBA(11, 20, color.NRGBA{R: 200, G: 100, B: 50, A: 128}) // half transparent: stays straight, not premultiplied
+// testPixmaps is testIcon as the panel gets it.
+var testPixmaps = []pixmap{
+	{Width: 1, Height: 1, Data: []byte{255, 7, 8, 9}},
+	{Width: 2, Height: 1, Data: []byte{255, 1, 2, 3, 128, 200, 100, 50}},
+}
 
-	got := toPixmap(img)
-	want := pixmap{Width: 2, Height: 1, Data: []byte{255, 1, 2, 3, 128, 200, 100, 50}}
+// testImageData is testIcon's largest size as the notification server gets it.
+var testImageData = imageData{Width: 2, Height: 1, RowStride: 8, HasAlpha: true, BitsPerSample: 8, Channels: 4,
+	Data: []byte{1, 2, 3, 255, 200, 100, 50, 128}}
 
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v, want %v", got, want)
+// checkImage checks that a received notification carries testImageData, and nothing else, in its hints.
+func checkImage(t *testing.T, notification []any) {
+	t.Helper()
+
+	hints, _ := notification[6].(map[string]dbus.Variant)
+
+	v, ok := hints["image-data"]
+	if !ok || len(hints) != 1 {
+		t.Fatalf("hints %v, want only image-data", hints)
+	}
+
+	var got imageData
+	if err := v.Store(&got); err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(got, testImageData) {
+		t.Errorf("image-data %v, want %v", got, testImageData)
 	}
 }
 
-func TestLoadPixmaps(t *testing.T) {
-	dir := t.TempDir()
+// TestImageDataSignature checks the type that's sent: godbus doesn't keep it for the receiver's hints.
+func TestImageDataSignature(t *testing.T) {
+	if got := dbus.MakeVariant(toImageData(testIcon[1])).Signature().String(); got != "(iiibiiay)" {
+		t.Errorf("got %q", got)
+	}
+}
 
+func TestToNRGBA(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(10, 20, 14, 22))
+	img.SetNRGBA(11, 21, color.NRGBA{R: 1, G: 2, B: 3, A: 255})
+	img.SetNRGBA(12, 21, color.NRGBA{R: 200, G: 100, B: 50, A: 128}) // half transparent: stays straight, not premultiplied
+
+	// A part that's not at the origin, with gaps between its rows.
+	if got := toNRGBA(img.SubImage(image.Rect(11, 21, 13, 22))); !reflect.DeepEqual(got, testIcon[1]) {
+		t.Errorf("got %v, want %v", got, testIcon[1])
+	}
+}
+
+func TestLoadIcon(t *testing.T) {
 	var buf bytes.Buffer
-	img := image.NewNRGBA(image.Rect(0, 0, 3, 2))
-	img.SetNRGBA(0, 0, color.NRGBA{R: 9, G: 8, B: 7, A: 255})
-	if err := png.Encode(&buf, img); err != nil {
+	if err := png.Encode(&buf, testIcon[1]); err != nil {
 		t.Fatal(err)
 	}
 
-	icon := filepath.Join(dir, "icon.png")
-	if err := os.WriteFile(icon, buf.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	fsys := fstest.MapFS{"icon.png": {Data: buf.Bytes()}, "empty.png": {}}
 
-	pixmaps, err := loadPixmaps(icon, icon)
+	icon, err := loadIcon(fsys, "icon.png", "icon.png")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(pixmaps) != 2 || pixmaps[0].Width != 3 || pixmaps[0].Height != 2 || len(pixmaps[0].Data) != 3*2*4 ||
-		!bytes.Equal(pixmaps[0].Data[:4], []byte{255, 9, 8, 7}) {
-		t.Errorf("got %v", pixmaps)
+	if want := []*image.NRGBA{testIcon[1], testIcon[1]}; !reflect.DeepEqual(icon, want) {
+		t.Errorf("got %v, want %v", icon, want)
 	}
 
-	if _, err := loadPixmaps(icon, filepath.Join(dir, "missing.png")); err == nil {
+	if _, err := loadIcon(fsys, "icon.png", "missing.png"); err == nil {
 		t.Error("no error for a missing file")
 	}
 
-	if _, err := loadPixmaps(touch(t, dir, "empty.png")); err == nil {
+	if _, err := loadIcon(fsys, "empty.png"); err == nil {
 		t.Error("no error for a file that isn't a PNG")
+	}
+}
+
+// TestEmbeddedIcon checks the icon that's built in.
+func TestEmbeddedIcon(t *testing.T) {
+	icon, err := loadIcon(iconFS, iconFiles...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sizes := make([]image.Point, 0, len(icon))
+	for _, img := range icon {
+		sizes = append(sizes, img.Rect.Size())
+	}
+
+	if want := []image.Point{{X: 24, Y: 24}, {X: 48, Y: 48}}; !reflect.DeepEqual(sizes, want) {
+		t.Errorf("sizes %v, want %v", sizes, want)
 	}
 }
 
@@ -246,20 +295,23 @@ func TestSendNotification(t *testing.T) {
 	address := privateBus(t)
 	server := startNotificationServer(t, address)
 
-	if err := sendNotification(connect(t, address), "Title", "Some text.", "/icon.png"); err != nil {
+	if err := sendNotification(connect(t, address), "Title", "Some text.", testImageData); err != nil {
 		t.Fatal(err)
 	}
 
-	want := []any{"update-notifier", uint32(0), "/icon.png", "Title", "Some text.", []string{}, map[string]dbus.Variant{},
-		int32(-1)}
+	got := receive(t, server.got, "notification")
+	checkImage(t, got)
 
-	if got := receive(t, server.got, "notification"); !reflect.DeepEqual(got, want) {
+	got[6] = nil // the hints, checked above
+	want := []any{"update-notifier", uint32(0), "", "Title", "Some text.", []string{}, nil, int32(-1)}
+
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
 	}
 }
 
 func TestSendNotificationWithoutServer(t *testing.T) {
-	if err := sendNotification(connect(t, privateBus(t)), "Title", "Some text.", "/icon.png"); err == nil {
+	if err := sendNotification(connect(t, privateBus(t)), "Title", "Some text.", testImageData); err == nil {
 		t.Error("no error without a notification server")
 	}
 }
@@ -320,7 +372,7 @@ func TestSNITray(t *testing.T) {
 	property("Id", &id)
 	property("IconPixmap", &icon)
 
-	if status != statusPassive || id != "update-notifier" || !reflect.DeepEqual(icon, testIcon) {
+	if status != statusPassive || id != "update-notifier" || !reflect.DeepEqual(icon, testPixmaps) {
 		t.Errorf("starts with status %q, id %q, icon %v", status, id, icon)
 	}
 
@@ -363,7 +415,10 @@ func TestSNITray(t *testing.T) {
 
 	tray.notify("There are 3 updates ready to install.")
 
-	if got := receive(t, server.got, "notification"); got[3] != notifyTitle || got[4] != "There are 3 updates ready to install." {
+	got := receive(t, server.got, "notification")
+	checkImage(t, got)
+
+	if got[3] != notifyTitle || got[4] != "There are 3 updates ready to install." {
 		t.Errorf("notification %v", got)
 	}
 

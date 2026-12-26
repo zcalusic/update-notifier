@@ -30,7 +30,6 @@ To run:
 - a panel that shows StatusNotifierItem icons (Xfce, KDE Plasma, LXQt, Cinnamon, waybar, ...; GNOME with the
   AppIndicator extension); older trays that only support XEmbed won't show the icon
 - a notification server (any that implements the freedesktop.org notification spec, such as xfce4-notifyd)
-- gnome-icon-theme (icons)
 - apt-get (to check for updates)
 - apt-daily.timer (or similar, to periodically update package lists in the background)
 
@@ -67,7 +66,7 @@ Without arguments, it stays running and shows the icon whenever updates are avai
 
 The icon is hidden while a package manager is working, and updates are checked again as soon as it finishes. Package managers are detected by the locks they hold on the dpkg and apt lock files, which any user can see in ```/proc/locks```, so it doesn't matter which one is used.
 
-The icon and the notifications go over the session D-Bus, so no GUI libraries are needed. If there's no panel to show the icon, that's logged once, and the icon appears as soon as a panel starts (also after a panel restart).
+The icon and the notifications go over the session D-Bus, so no GUI libraries are needed. The icon itself is built into the binary. If there's no panel to show the icon, that's logged once, and the icon appears as soon as a panel starts (also after a panel restart).
 
 If a check fails, the error is logged to standard error and the previous number of updates is kept. The exit status is 2 for invalid arguments, and 1 if the session bus can't be reached or goes away (the session ended).
 
@@ -76,6 +75,8 @@ If a check fails, the error is logged to standard error and the previous number 
 Contributors are welcome, just open a new issue / pull request.
 
 ## License
+
+The icon is from [gnome-icon-theme](https://download.gnome.org/sources/gnome-icon-theme/3.12/), by the [GNOME Project](https://www.gnome.org/), and is licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/us/) (see [icons/LICENSE](icons/LICENSE)). Everything else is under the MIT license:
 
 ```
 The MIT License (MIT)

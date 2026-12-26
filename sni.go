@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/draw"
 	"image/png"
+	"io/fs"
 	"log"
 	"os"
 	"time"
@@ -47,12 +48,20 @@ type toolTip struct {
 	Text     string
 }
 
-// loadPixmaps reads PNG files, one pixmap each.
-func loadPixmaps(files ...string) ([]pixmap, error) {
-	pixmaps := make([]pixmap, 0, len(files))
+// imageData is the (iiibiiay) image of a notification: rows of RGBA, not premultiplied.
+type imageData struct {
+	Width, Height, RowStride int32
+	HasAlpha                 bool
+	BitsPerSample, Channels  int32
+	Data                     []byte
+}
+
+// loadIcon reads an icon from PNG files, one for each size.
+func loadIcon(fsys fs.FS, files ...string) ([]*image.NRGBA, error) {
+	icon := make([]*image.NRGBA, 0, len(files))
 
 	for _, file := range files {
-		f, err := os.Open(file) //nolint:gosec // G304: the paths are the app's icon constants
+		f, err := fsys.Open(file)
 		if err != nil {
 			return nil, err
 		}
@@ -64,25 +73,47 @@ func loadPixmaps(files ...string) ([]pixmap, error) {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 
-		pixmaps = append(pixmaps, toPixmap(img))
+		icon = append(icon, toNRGBA(img))
 	}
 
-	return pixmaps, nil
+	return icon, nil
 }
 
-// toPixmap converts an image to straight (not premultiplied) ARGB32 in network byte order.
-func toPixmap(img image.Image) pixmap {
+// toNRGBA converts an image to straight (not premultiplied) RGBA, without gaps between the rows.
+func toNRGBA(img image.Image) *image.NRGBA {
 	b := img.Bounds()
 	nrgba := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(nrgba, nrgba.Bounds(), img, b.Min, draw.Src)
 
-	data := make([]byte, 0, len(nrgba.Pix))
-	for i := 0; i < len(nrgba.Pix); i += 4 {
-		p := nrgba.Pix[i : i+4 : i+4]
+	return nrgba
+}
+
+// toPixmap converts an image from toNRGBA to the tray's form.
+func toPixmap(img *image.NRGBA) pixmap {
+	data := make([]byte, 0, len(img.Pix))
+	for i := 0; i < len(img.Pix); i += 4 {
+		p := img.Pix[i : i+4 : i+4]
 		data = append(data, p[3], p[0], p[1], p[2])
 	}
 
-	return pixmap{Width: int32(b.Dx()), Height: int32(b.Dy()), Data: data} //nolint:gosec // G115: icon sizes fit in int32
+	return pixmap{
+		Width:  int32(img.Rect.Dx()), //nolint:gosec // G115: icon sizes fit in int32
+		Height: int32(img.Rect.Dy()), //nolint:gosec // G115: icon sizes fit in int32
+		Data:   data,
+	}
+}
+
+// toImageData converts an image from toNRGBA to the notification's form.
+func toImageData(img *image.NRGBA) imageData {
+	return imageData{
+		Width:         int32(img.Rect.Dx()), //nolint:gosec // G115: icon sizes fit in int32
+		Height:        int32(img.Rect.Dy()), //nolint:gosec // G115: icon sizes fit in int32
+		RowStride:     int32(img.Stride),    //nolint:gosec // G115: icon sizes fit in int32
+		HasAlpha:      true,
+		BitsPerSample: 8,
+		Channels:      4,
+		Data:          img.Pix,
+	}
 }
 
 // sniItem answers the panel's calls on the item. Clicks do nothing.
@@ -99,7 +130,8 @@ func (sniItem) Scroll(_ int32, _ string) *dbus.Error     { return nil }
 // (prop locks them).
 type sniTray struct {
 	conn   *dbus.Conn
-	name   string // our bus name, as registered with the watcher
+	name   string    // our bus name, as registered with the watcher
+	image  imageData // the notifications' icon
 	props  *prop.Properties
 	logger *log.Logger
 	status string // as last set
@@ -108,13 +140,20 @@ type sniTray struct {
 }
 
 // newSNITray puts an item on conn, hidden, and registers it with the panel, now and whenever the panel's watcher
-// starts again. The returned channel is closed when the connection is lost.
-func newSNITray(conn *dbus.Conn, icon []pixmap, logger *log.Logger) (*sniTray, <-chan struct{}, error) {
+// starts again. The icon has one image or more, the largest last. The returned channel is closed when the connection is
+// lost.
+func newSNITray(conn *dbus.Conn, icon []*image.NRGBA, logger *log.Logger) (*sniTray, <-chan struct{}, error) {
 	t := &sniTray{
 		conn:   conn,
 		name:   fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid()),
+		image:  toImageData(icon[len(icon)-1]),
 		logger: logger,
 		status: statusPassive,
+	}
+
+	pixmaps := make([]pixmap, 0, len(icon))
+	for _, img := range icon {
+		pixmaps = append(pixmaps, toPixmap(img))
 	}
 
 	constant := func(v any) *prop.Prop { return &prop.Prop{Value: v, Emit: prop.EmitFalse} }
@@ -126,7 +165,7 @@ func newSNITray(conn *dbus.Conn, icon []pixmap, logger *log.Logger) (*sniTray, <
 		"Status":     constant(statusPassive),
 		"WindowId":   constant(int32(0)),
 		"IconName":   constant(""),
-		"IconPixmap": constant(icon),
+		"IconPixmap": constant(pixmaps),
 		"ToolTip":    constant(toolTip{Icon: []pixmap{}, Title: "update-notifier"}),
 		"ItemIsMenu": constant(false),
 	}})
@@ -248,25 +287,27 @@ func (t *sniTray) emit(signal string, values ...any) {
 }
 
 func (t *sniTray) notify(text string) {
-	if err := sendNotification(t.conn, notifyTitle, text, notifyIcon); err != nil {
+	if err := sendNotification(t.conn, notifyTitle, text, t.image); err != nil {
 		t.logger.Printf("can't show a notification: %v", err)
 	}
 }
 
 // sendNotification asks the desktop's notification server to show a notification.
-func sendNotification(conn *dbus.Conn, summary, body, icon string) error {
+func sendNotification(conn *dbus.Conn, summary, body string, icon imageData) error {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 
+	hints := map[string]dbus.Variant{"image-data": dbus.MakeVariant(icon)}
+
 	return conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications").CallWithContext(ctx,
 		"org.freedesktop.Notifications.Notify", 0,
-		"update-notifier",         // app_name
-		uint32(0),                 // replaces_id: a new notification
-		icon,                      // app_icon
-		summary,                   // summary
-		body,                      // body
-		[]string{},                // actions
-		map[string]dbus.Variant{}, // hints
-		int32(-1),                 // expire_timeout: the server's default
+		"update-notifier", // app_name
+		uint32(0),         // replaces_id: a new notification
+		"",                // app_icon: none, the image is in the hints
+		summary,           // summary
+		body,              // body
+		[]string{},        // actions
+		hints,             // hints
+		int32(-1),         // expire_timeout: the server's default
 	).Err
 }

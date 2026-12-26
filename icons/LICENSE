@@ -1,0 +1,11 @@
+The icons in this directory are not covered by the MIT license of the rest of the project.
+
+software-update-available-24.png and software-update-available-48.png are the 24x24 and 48x48 versions of
+status/software-update-available.png from gnome-icon-theme 3.12.0, unmodified.
+
+Author: GNOME Project, https://www.gnome.org/
+Source: https://download.gnome.org/sources/gnome-icon-theme/3.12/
+
+GNOME icon theme is distributed under the terms of either GNU LGPL v.3 or Creative Commons BY-SA 3.0 license. The icons
+are used here under the latter, the Creative Commons Attribution-Share Alike 3.0 United States License:
+https://creativecommons.org/licenses/by-sa/3.0/us/

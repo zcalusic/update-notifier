@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,8 +32,6 @@ const (
 	dpkgStatus = "/var/lib/dpkg/status"
 
 	notifyTitle = "Software updates available"
-	// The notification's icon. The tray's are trayIcons.
-	notifyIcon = "/usr/share/icons/gnome/48x48/status/software-update-available.png"
 
 	usage = `Usage: update-notifier [-h] [-version]
 
@@ -56,12 +55,17 @@ var (
 	reLock    = regexp.MustCompile(`[0-9a-f]+:[0-9a-f]+:(\d+) `)
 	reSummary = regexp.MustCompile(`(?m:^(\d+) upgraded, (\d+) newly installed)`)
 
-	// The tray icon, in the sizes the panel can choose from.
-	trayIcons = []string{
-		"/usr/share/icons/gnome/24x24/status/software-update-available.png",
-		"/usr/share/icons/gnome/48x48/status/software-update-available.png",
+	// The icon's sizes, smallest first: the panel chooses from all, notifications use the largest.
+	iconFiles = []string{
+		"icons/software-update-available-24.png",
+		"icons/software-update-available-48.png",
 	}
 )
+
+// The icons are from gnome-icon-theme, under their own license, see icons/LICENSE.
+//
+//go:embed icons/*.png
+var iconFS embed.FS
 
 // tray is the part of the desktop that the notifier talks to.
 type tray interface {
@@ -261,7 +265,7 @@ func serve() error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	icon, err := loadPixmaps(trayIcons...)
+	icon, err := loadIcon(iconFS, iconFiles...)
 	if err != nil {
 		return err
 	}
