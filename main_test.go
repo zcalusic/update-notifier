@@ -5,11 +5,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -17,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 // fakeTray records what the notifier asks of the desktop.
@@ -622,5 +626,123 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr %q, want %q", stderr.String(), tt.stderr)
 			}
 		})
+	}
+}
+
+// privateBus starts a D-Bus daemon of its own for the test and returns its address. The test is skipped where
+// dbus-daemon isn't installed.
+func privateBus(t *testing.T) string {
+	t.Helper()
+
+	daemon, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon not installed")
+	}
+
+	dir := t.TempDir()
+	config := filepath.Join(dir, "bus.conf")
+	if err := os.WriteFile(config, []byte(`<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <listen>unix:dir=`+dir+`</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(daemon, "--nofork", "--nopidfile", "--print-address", "--config-file="+config)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	address, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("no address from dbus-daemon: %v", err)
+	}
+
+	return strings.TrimSpace(address)
+}
+
+// connectTo returns a connect function for the bus at address.
+func connectTo(address string) func(...dbus.ConnOption) (*dbus.Conn, error) {
+	return func(opts ...dbus.ConnOption) (*dbus.Conn, error) { return dbus.Connect(address, opts...) }
+}
+
+// notificationServer records the notifications it's asked to show.
+type notificationServer struct {
+	got chan []any
+}
+
+//nolint:unparam // godbus needs the *dbus.Error result on exported methods
+func (s notificationServer) Notify(appName string, replacesID uint32, appIcon, summary, body string, actions []string,
+	hints map[string]dbus.Variant, timeout int32,
+) (uint32, *dbus.Error) {
+	s.got <- []any{appName, replacesID, appIcon, summary, body, actions, hints, timeout}
+
+	return 1, nil
+}
+
+func TestSendNotification(t *testing.T) {
+	address := privateBus(t)
+
+	conn, err := dbus.Connect(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	server := notificationServer{got: make(chan []any, 1)}
+	if err := conn.Export(server, "/org/freedesktop/Notifications", "org.freedesktop.Notifications"); err != nil {
+		t.Fatal(err)
+	}
+
+	if reply, err := conn.RequestName("org.freedesktop.Notifications", dbus.NameFlagDoNotQueue); err != nil ||
+		reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("can't own the name: %v, %v", reply, err)
+	}
+
+	if err := sendNotification(connectTo(address), "Title", "Some text.", "/icon.png"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []any{"update-notifier", uint32(0), "/icon.png", "Title", "Some text.", []string{}, map[string]dbus.Variant{},
+		int32(-1)}
+
+	select {
+	case got := <-server.got:
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no notification")
+	}
+}
+
+func TestSendNotificationWithoutServer(t *testing.T) {
+	if err := sendNotification(connectTo(privateBus(t)), "Title", "Some text.", "/icon.png"); err == nil {
+		t.Error("no error without a notification server")
+	}
+}
+
+func TestSendNotificationWithoutBus(t *testing.T) {
+	address := "unix:path=" + filepath.Join(t.TempDir(), "missing")
+	if err := sendNotification(connectTo(address), "Title", "Some text.", "/icon.png"); err == nil {
+		t.Error("no error without a bus")
 	}
 }

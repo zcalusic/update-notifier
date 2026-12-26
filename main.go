@@ -23,15 +23,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"github.com/mattn/go-gtk/glib"
 	"github.com/mattn/go-gtk/gtk"
-	notify "github.com/mqu/go-notify"
 )
 
 const (
 	aptGet     = "/usr/bin/apt-get"
 	procLocks  = "/proc/locks"
 	dpkgStatus = "/var/lib/dpkg/status"
+
+	notifyTitle = "Software updates available"
+	notifyIcon  = "/usr/share/icons/gnome/48x48/status/software-update-available.png"
 
 	usage = `Usage: update-notifier [-h] [-version]
 
@@ -68,9 +71,10 @@ type tray interface {
 	notify(text string)
 }
 
-// gtkTray is a tray backed by a GTK status icon and libnotify.
+// gtkTray is a tray backed by a GTK status icon, with notifications sent over D-Bus.
 type gtkTray struct {
-	icon *gtk.StatusIcon
+	icon   *gtk.StatusIcon
+	logger *log.Logger
 }
 
 func (t gtkTray) show() {
@@ -89,14 +93,31 @@ func (t gtkTray) setTooltip(text string) {
 	t.icon.SetTooltipMarkup(text)
 }
 
-func (gtkTray) notify(text string) {
-	notify.Init("update-notifier")
-	defer notify.UnInit()
-
-	if notification := notify.NotificationNew("Software updates available", text,
-		"/usr/share/icons/gnome/48x48/status/software-update-available.png"); notification != nil {
-		_ = notify.NotificationShow(notification) // ignore errors
+func (t gtkTray) notify(text string) {
+	if err := sendNotification(dbus.ConnectSessionBus, notifyTitle, text, notifyIcon); err != nil {
+		t.logger.Printf("can't show a notification: %v", err)
 	}
+}
+
+// sendNotification asks the desktop's notification server to show a notification, over a bus connection of its own.
+func sendNotification(connect func(...dbus.ConnOption) (*dbus.Conn, error), summary, body, icon string) error {
+	conn, err := connect()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	return conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications").Call(
+		"org.freedesktop.Notifications.Notify", 0,
+		"update-notifier",         // app_name
+		uint32(0),                 // replaces_id: a new notification
+		icon,                      // app_icon
+		summary,                   // summary
+		body,                      // body
+		[]string{},                // actions
+		map[string]dbus.Variant{}, // hints
+		int32(-1),                 // expire_timeout: the server's default
+	).Err
 }
 
 // notifier holds the state of the update checks.
@@ -289,7 +310,7 @@ func serve() {
 	icon.SetVisible(false)
 
 	n := &notifier{
-		tray:       gtkTray{icon: icon},
+		tray:       gtkTray{icon: icon, logger: log.Default()},
 		locksFile:  procLocks,
 		lockFiles:  packageLocks,
 		statusFile: dpkgStatus,
