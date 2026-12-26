@@ -19,11 +19,6 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Install GTK and libnotify headers
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libgtk2.0-dev libnotify-dev
-
     - name: Set up Go
       uses: actions/setup-go@v7
       with:
@@ -31,6 +26,11 @@ jobs:
 
     - name: Build
       run: go build -v ./...
+
+    - name: Build 32-bit and arm64
+      run: |
+        GOARCH=386 go build ./...
+        GOARCH=arm64 go build ./...
 
     - name: Vet
       run: go vet ./...
