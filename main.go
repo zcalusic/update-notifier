@@ -18,14 +18,11 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
-	"github.com/mattn/go-gtk/glib"
-	"github.com/mattn/go-gtk/gtk"
 )
 
 const (
@@ -34,7 +31,8 @@ const (
 	dpkgStatus = "/var/lib/dpkg/status"
 
 	notifyTitle = "Software updates available"
-	notifyIcon  = "/usr/share/icons/gnome/48x48/status/software-update-available.png"
+	// The notification's icon. The tray's are trayIcons.
+	notifyIcon = "/usr/share/icons/gnome/48x48/status/software-update-available.png"
 
 	usage = `Usage: update-notifier [-h] [-version]
 
@@ -57,11 +55,13 @@ var (
 	// The inode of a locked file, from a line like "1: POSIX ADVISORY WRITE 1234 fe:01:131 0 EOF".
 	reLock    = regexp.MustCompile(`[0-9a-f]+:[0-9a-f]+:(\d+) `)
 	reSummary = regexp.MustCompile(`(?m:^(\d+) upgraded, (\d+) newly installed)`)
-)
 
-func init() {
-	runtime.LockOSThread() // all GTK calls must come from the thread that initialized it
-}
+	// The tray icon, in the sizes the panel can choose from.
+	trayIcons = []string{
+		"/usr/share/icons/gnome/24x24/status/software-update-available.png",
+		"/usr/share/icons/gnome/48x48/status/software-update-available.png",
+	}
+)
 
 // tray is the part of the desktop that the notifier talks to.
 type tray interface {
@@ -69,55 +69,6 @@ type tray interface {
 	hide()
 	setTooltip(text string)
 	notify(text string)
-}
-
-// gtkTray is a tray backed by a GTK status icon, with notifications sent over D-Bus.
-type gtkTray struct {
-	icon   *gtk.StatusIcon
-	logger *log.Logger
-}
-
-func (t gtkTray) show() {
-	if !t.icon.GetVisible() {
-		t.icon.SetVisible(true)
-	}
-}
-
-func (t gtkTray) hide() {
-	if t.icon.GetVisible() {
-		t.icon.SetVisible(false)
-	}
-}
-
-func (t gtkTray) setTooltip(text string) {
-	t.icon.SetTooltipMarkup(text)
-}
-
-func (t gtkTray) notify(text string) {
-	if err := sendNotification(dbus.ConnectSessionBus, notifyTitle, text, notifyIcon); err != nil {
-		t.logger.Printf("can't show a notification: %v", err)
-	}
-}
-
-// sendNotification asks the desktop's notification server to show a notification, over a bus connection of its own.
-func sendNotification(connect func(...dbus.ConnOption) (*dbus.Conn, error), summary, body, icon string) error {
-	conn, err := connect()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-
-	return conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications").Call(
-		"org.freedesktop.Notifications.Notify", 0,
-		"update-notifier",         // app_name
-		uint32(0),                 // replaces_id: a new notification
-		icon,                      // app_icon
-		summary,                   // summary
-		body,                      // body
-		[]string{},                // actions
-		map[string]dbus.Variant{}, // hints
-		int32(-1),                 // expire_timeout: the server's default
-	).Err
 }
 
 // notifier holds the state of the update checks.
@@ -299,18 +250,29 @@ func aptSimulate(binary string) (string, error) {
 	return out.String(), err
 }
 
-// serve shows the tray icon and keeps it up to date, forever.
-func serve() {
-	// https://github.com/mattn/go-gtk/issues/251
-	gtk.Init(nil)
-	glib.SetApplicationName("update-notifier")
+// errBusLost is returned by serve when the session bus goes away, usually because the session ended.
+var errBusLost = errors.New("lost the connection to the session bus")
 
-	icon := gtk.NewStatusIconFromFile("/usr/share/icons/gnome/24x24/status/software-update-available.png")
-	icon.SetTitle("update-notifier")
-	icon.SetVisible(false)
+// serve shows the tray icon and keeps it up to date, until the session ends.
+func serve() error {
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	icon, err := loadPixmaps(trayIcons...)
+	if err != nil {
+		return err
+	}
+
+	t, lost, err := newSNITray(conn, icon, log.Default())
+	if err != nil {
+		return err
+	}
 
 	n := &notifier{
-		tray:       gtkTray{icon: icon, logger: log.Default()},
+		tray:       t,
 		locksFile:  procLocks,
 		lockFiles:  packageLocks,
 		statusFile: dpkgStatus,
@@ -319,23 +281,37 @@ func serve() {
 		logger:     log.Default(),
 	}
 
-	// Don't fight with system notifications during login.
-	glib.TimeoutAdd(15000, func() bool {
-		n.tick()
+	return loop(n.tick, 15*time.Second, time.Second, lost)
+}
 
-		glib.TimeoutAdd(1000, func() bool {
-			n.tick()
-			return true // keep the timer running
-		})
+// loop calls tick after the first delay, then every interval, until stop is closed. Ticks that come while tick runs
+// are dropped.
+func loop(tick func(), first, interval time.Duration, stop <-chan struct{}) error {
+	timer := time.NewTimer(first) // don't fight with system notifications during login
+	defer timer.Stop()
 
-		return false // the first check is done only once
-	})
+	select {
+	case <-timer.C:
+	case <-stop:
+		return errBusLost
+	}
 
-	gtk.Main()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		tick()
+
+		select {
+		case <-ticker.C:
+		case <-stop:
+			return errBusLost
+		}
+	}
 }
 
 // run handles the command line, and calls start if there's nothing else to do.
-func run(args []string, stdout, stderr io.Writer, start func()) int {
+func run(args []string, stdout, stderr io.Writer, start func() error) int {
 	flags := flag.NewFlagSet("update-notifier", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // messages are printed below
 	version := flags.Bool("version", false, "")
@@ -360,7 +336,11 @@ func run(args []string, stdout, stderr io.Writer, start func()) int {
 		return 0
 	}
 
-	start()
+	if err := start(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "update-notifier: %v\n", err)
+
+		return 1
+	}
 
 	return 0
 }
