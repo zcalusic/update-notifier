@@ -1,4 +1,4 @@
-module github.com/zcalusic/update-notifier
+module github.com/zcalusic/update-notifier/v2
 
 go 1.27
 

@@ -1,7 +1,7 @@
 # Update notifier
 
 [![Build Status](https://github.com/zcalusic/update-notifier/actions/workflows/go.yml/badge.svg)](https://github.com/zcalusic/update-notifier/actions/workflows/go.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/zcalusic/update-notifier.svg)](https://pkg.go.dev/github.com/zcalusic/update-notifier)
+[![Go Reference](https://pkg.go.dev/badge/github.com/zcalusic/update-notifier/v2.svg)](https://pkg.go.dev/github.com/zcalusic/update-notifier/v2)
 [![License](https://img.shields.io/badge/license-MIT-a31f34.svg?maxAge=2592000)](https://github.com/zcalusic/update-notifier/blob/master/LICENSE)
 [![Powered by](https://img.shields.io/badge/powered_by-Go-5272b4.svg?maxAge=2592000)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-Linux-009bde.svg?maxAge=2592000)](https://www.linuxfoundation.org/)
@@ -37,7 +37,7 @@ To run:
 ## Installation
 
 ```
-go install github.com/zcalusic/update-notifier@latest
+go install github.com/zcalusic/update-notifier/v2@latest
 ```
 
 Here's a simple desktop file you can save as ```~/.config/autostart/update-notifier.desktop```, so that application is
